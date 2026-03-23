@@ -1,22 +1,34 @@
 server:
   port: ${SERVER_PORT:8081}
+  tomcat:
+    threads:
+      max: 500
+      min-spare: 50
+    accept-count: 200
+    max-connections: 10000
 spring:
   application:
     name: hmdp
   datasource:
-    driver-class-name: com.mysql.jdbc.Driver
-    url: jdbc:mysql://127.0.0.1:3306/hmdp?useSSL=false&serverTimezone=UTC&allowPublicKeyRetrieval=true
+    driver-class-name: com.mysql.cj.jdbc.Driver
+    url: jdbc:mysql://127.0.0.1:3306/hmdp?useSSL=false&serverTimezone=UTC&allowPublicKeyRetrieval=true&characterEncoding=UTF-8
     username: root
     password: 123
+    hikari:
+      maximum-pool-size: 100
+      minimum-idle: 20
+      idle-timeout: 30000
+      connection-timeout: 10000
+      max-lifetime: 1800000
   redis:
     host: localhost
     port: 6379
     password: 123321
     lettuce:
       pool:
-        max-active: 10
-        max-idle: 10
-        min-idle: 1
+        max-active: 100
+        max-idle: 50
+        min-idle: 10
         time-between-eviction-runs: 10s
   jackson:
     default-property-inclusion: non_null # JSON处理时忽略非空字段
@@ -27,4 +39,4 @@ logging:
     # 控制台输出格式：时间 [端口] [线程] 级别 类名 - 消息
     console: "%d{HH:mm:ss.SSS} %clr([%X{serverPort}]){yellow} [%thread] %-5level %logger{36} - %msg%n"
   level:
-    com.hmdp: debug
+    com.hmdp: info
