@@ -39,4 +39,4 @@ logging:
     # 控制台输出格式：时间 [端口] [线程] 级别 类名 - 消息
     console: "%d{HH:mm:ss.SSS} %clr([%X{serverPort}]){yellow} [%thread] %-5level %logger{36} - %msg%n"
   level:
-    com.hmdp: info
+    com.hmdp: debug

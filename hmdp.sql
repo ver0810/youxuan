@@ -1282,3 +1282,19 @@ CREATE TABLE `tb_voucher_order`  (
 -- ----------------------------
 
 SET FOREIGN_KEY_CHECKS = 1;
+
+-- ----------------------------
+-- Table structure for tb_voucher_order_outbox
+-- ----------------------------
+DROP TABLE IF EXISTS `tb_voucher_order_outbox`;
+CREATE TABLE `tb_voucher_order_outbox` (
+  `id` bigint(20) NOT NULL COMMENT '主键',
+  `order_id` bigint(20) NOT NULL COMMENT '关联 of 订单ID',
+  `payload` text NOT NULL COMMENT '消息负载(JSON格式)',
+  `status` tinyint(4) NOT NULL DEFAULT '0' COMMENT '状态：0-待发送(PENDING), 1-发送成功(SUCCESS), 2-重试中(RETRY), 3-发送失败(FAILED)',
+  `retry_count` int(11) NOT NULL DEFAULT '0' COMMENT '重试次数',
+  `create_time` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
+  `update_time` datetime NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
+  PRIMARY KEY (`id`),
+  KEY `idx_status` (`status`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='秒杀订单本地消息表';

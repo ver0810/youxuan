@@ -3,7 +3,9 @@ package com.hmdp.service.impl;
 import cn.hutool.core.bean.BeanUtil;
 import com.hmdp.dto.Result;
 import com.hmdp.entity.VoucherOrder;
+import com.hmdp.entity.VoucherOrderOutbox;
 import com.hmdp.mapper.VoucherOrderMapper;
+import com.hmdp.mapper.VoucherOrderOutboxMapper;
 import com.hmdp.service.ISeckillVoucherService;
 import com.hmdp.service.IVoucherOrderService;
 import com.baomidou.mybatisplus.extension.service.impl.ServiceImpl;
@@ -53,7 +55,10 @@ public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, Vou
     private RedissonClient redissonClient;
 
     @Resource
-    private IVoucherOrderService voucherOrderService; // 注入自身代理对象，解决事务失效问题
+    private IVoucherOrderService voucherOrderService;
+
+    @Resource
+    private VoucherOrderOutboxMapper outboxMapper;
 
     private static final DefaultRedisScript<Long> SECKILL_SCRIPT;
 
@@ -86,22 +91,92 @@ public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, Vou
             new ThreadPoolExecutor.CallerRunsPolicy()
     );
 
+    // 本地消息表自愈调度器
+    private final ScheduledExecutorService OUTBOX_RECOVERY_EXECUTOR = Executors.newSingleThreadScheduledExecutor(
+            r -> new Thread(r, "outbox-recovery-task")
+    );
+
     @PostConstruct
     private void init() {
         // 1. 初始化消息队列消费组 (自愈逻辑)
+        // ... (保持原逻辑)
         try {
-            // 尝试创建消费组：队列名为 stream.orders，组名为 order-group，从第一条消息(0)开始消费，如果队列不存在则自动创建(MKSTREAM)
             stringRedisTemplate.opsForStream().createGroup("stream.orders", ReadOffset.from("0"), "order-group");
             log.info("成功创建 Redis Stream 消费组 order-group");
         } catch (Exception e) {
-            // 如果消费组已存在，Redis 会报错，这里捕获并忽略即可
             log.info("消费组 order-group 已存在，无需重复创建");
         }
 
-        // 2. 开启 16 个并发消费者，每个消费者分配唯一的名称
+        // 2. 开启 16 个并发消费者
         for (int i = 1; i <= 16; i++) {
             String consumerName = "c" + i;
             SECKILL_ORDER_EXECUTOR.submit(new VoucherOrderHandler(consumerName));
+        }
+
+        // 3. 启动 Outbox 消息表扫描任务
+        OUTBOX_RECOVERY_EXECUTOR.scheduleAtFixedRate(this::recoverOutboxMessages, 1, 1, TimeUnit.MINUTES);
+
+        // 4. 启动线程池动态监控任务 (简历核心亮点：可观测性设计)
+        OUTBOX_RECOVERY_EXECUTOR.scheduleAtFixedRate(() -> {
+            ThreadPoolExecutor executor = (ThreadPoolExecutor) SECKILL_ORDER_EXECUTOR;
+            log.info("===> [线程池监控] 活跃线程: {}, 队列任务: {}, 完成总数: {}, 核心线程: {}",
+                    executor.getActiveCount(),
+                    executor.getQueue().size(),
+                    executor.getCompletedTaskCount(),
+                    executor.getCorePoolSize());
+        }, 10, 10, TimeUnit.SECONDS);
+    }
+
+    /**
+     * Outbox 消息补偿逻辑：
+     * 扫描 tb_voucher_order_outbox 中状态为 0 (PENDING) 且创建时间超过 1 分钟的记录。
+     * 这类记录通常意味着 Lua 脚本执行成功但 Redis Stream 消息丢失，或者后续异步下单事务失败。
+     */
+    private void recoverOutboxMessages() {
+        try {
+            // 1. 查询超过 1 分钟仍处于 PENDING 状态的消息
+            java.time.LocalDateTime oneMinuteAgo = java.time.LocalDateTime.now().minusMinutes(1);
+            List<VoucherOrderOutbox> pendingMessages = outboxMapper.selectList(
+                    new com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper<VoucherOrderOutbox>()
+                            .eq(VoucherOrderOutbox::getStatus, 0)
+                            .le(VoucherOrderOutbox::getCreateTime, oneMinuteAgo)
+                            .last("LIMIT 100")
+            );
+
+            if (pendingMessages == null || pendingMessages.isEmpty()) {
+                return;
+            }
+
+            for (VoucherOrderOutbox message : pendingMessages) {
+                log.info("发现待补偿消息，订单ID: {}", message.getOrderId());
+                // 2. 校验数据库是否已有对应订单 (防止重复下单，虽然 createVoucherOrder 有幂等校验)
+                int count = query().eq("id", message.getOrderId()).count();
+                if (count > 0) {
+                    // 订单已入库，说明只是没来得及更新 Outbox 状态
+                    outboxMapper.update(null, new com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper<VoucherOrderOutbox>()
+                            .setEntityClass(VoucherOrderOutbox.class)
+                            .eq(VoucherOrderOutbox::getId, message.getId())
+                            .set(VoucherOrderOutbox::getStatus, 1));
+                    continue;
+                }
+
+                // 3. 订单未入库，尝试重新向 Redis Stream 投递消息
+                VoucherOrder order = cn.hutool.json.JSONUtil.toBean(message.getPayload(), VoucherOrder.class);
+                try {
+                    Map<String, Object> map = BeanUtil.beanToMap(order);
+                    stringRedisTemplate.opsForStream().add("stream.orders", map);
+                    
+                    // 4. 更新重试次数
+                    outboxMapper.update(null, new com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper<VoucherOrderOutbox>()
+                            .setEntityClass(VoucherOrderOutbox.class)
+                            .eq(VoucherOrderOutbox::getId, message.getId())
+                            .setSql("retry_count = retry_count + 1"));
+                } catch (Exception e) {
+                    log.error("补偿消息重投失败，订单ID: {}", message.getOrderId(), e);
+                }
+            }
+        } catch (Exception e) {
+            log.error("Outbox 补偿任务执行异常", e);
         }
     }
 
@@ -205,6 +280,18 @@ public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, Vou
         if (r != 0) {
             return Result.fail(r == 1 ? "库存不足" : "不能重复下单");
         }
+        
+        // 2.1 插入本地消息表 (PENDING状态)，用于后续自愈
+        VoucherOrderOutbox outbox = new VoucherOrderOutbox();
+        outbox.setId(redisIdWorker.nextId("outbox"));
+        outbox.setOrderId(orderId);
+        VoucherOrder vo = new VoucherOrder();
+        vo.setId(orderId); vo.setUserId(userId); vo.setVoucherId(voucherId);
+        outbox.setPayload(cn.hutool.json.JSONUtil.toJsonStr(vo));
+        outbox.setStatus(0); // 待处理
+        outbox.setRetryCount(0);
+        outboxMapper.insert(outbox);
+
         // 3. 直接返回订单ID，无需再操作成员变量 proxy
         return Result.ok(orderId);
     }
@@ -304,6 +391,14 @@ public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, Vou
             return;
         }
 
+        // 7. 保存订单
         save(voucherOrder);
+
+        // 8. 落地 Outbox 模式：更新本地消息表状态为 SUCCESS (1) (简历核心亮点)
+        // 这一步在异步下单的事务内执行。如果事务提交成功，说明 DB 订单和“已处理”状态同步达成
+        outboxMapper.update(null, new com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper<com.hmdp.entity.VoucherOrderOutbox>()
+                .setEntityClass(com.hmdp.entity.VoucherOrderOutbox.class)
+                .eq(com.hmdp.entity.VoucherOrderOutbox::getOrderId, voucherOrder.getId())
+                .set(com.hmdp.entity.VoucherOrderOutbox::getStatus, 1));
     }
 }
